@@ -7503,6 +7503,15 @@ CREATE TABLE IF NOT EXISTS save_points (
   checksum TEXT NOT NULL,
   PRIMARY KEY (task_id, idx)
 );
+CREATE TABLE IF NOT EXISTS step_starts (
+  task_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL,
+  PRIMARY KEY (task_id, step_id)
+);
 CREATE TABLE IF NOT EXISTS alarms (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   time INTEGER NOT NULL,
@@ -7522,6 +7531,9 @@ CREATE TABLE IF NOT EXISTS log (
   agent TEXT
 );
 `;
+function idempotencyKey(taskId, stepId) {
+  return "hamilton-" + createHash("sha256").update(JSON.stringify(["step", taskId, stepId])).digest("hex").slice(0, 24);
+}
 function checksum(taskId, idx, stepId, stepName, commit, time3) {
   return createHash("sha256").update(JSON.stringify([taskId, idx, stepId, stepName, commit, time3])).digest("hex").slice(0, 16);
 }
@@ -7587,7 +7599,7 @@ var Hamilton = class {
    */
   reset(now) {
     this.mutate(() => {
-      for (const table of ["save_points", "alarms", "log", "tasks", "agents"]) this.db.exec(`DELETE FROM ${table}`);
+      for (const table of ["save_points", "step_starts", "alarms", "log", "tasks", "agents"]) this.db.exec(`DELETE FROM ${table}`);
       this.setMeta("mode", "on");
       this.log(now, "mode", "The demo board was cleared. HAMILTON is on.", null, null);
     });
@@ -7648,8 +7660,48 @@ var Hamilton = class {
       enqueuedAt: Number(row.enqueued_at),
       waitingSince: Number(row.waiting_since),
       completedSteps: sps.map((s) => s.step_id),
-      savePoint: last ? this.toSavePoint(last) : null
+      savePoint: last ? this.toSavePoint(last) : null,
+      pendingStep: this.pendingStepFor(id)
     };
+  }
+  pendingStepFor(taskId) {
+    const r = this.db.prepare("SELECT * FROM step_starts WHERE task_id = ? ORDER BY started_at, step_id LIMIT 1").get(taskId);
+    if (!r) return null;
+    return {
+      stepId: r.step_id,
+      stepName: r.step_name,
+      idempotencyKey: idempotencyKey(taskId, r.step_id),
+      startedAt: Number(r.started_at),
+      attempts: Number(r.attempts)
+    };
+  }
+  /**
+   * Apollo: PHASE_TABLE_MAINTENANCE.agc PHASCHNG (comment at 84-86) records a program's phase before it runs a
+   * restartable section, so a restart resumes at the recorded phase. start_step records the step the same way,
+   * before the step runs, so a crash in the middle is known afterwards.
+   *
+   * Call before a step that changes the outside world (a refund, an email, a deploy).
+   * Returns a key that is the same for every attempt, so a service that honors idempotency keys
+   * ignores a repeat. This closes the window between a side effect and its save point.
+   */
+  startStep(agent, taskId, step, now) {
+    return this.mutate(() => {
+      this.touch(agent, now);
+      this.sweepInner(now);
+      const task = this.getTask(taskId);
+      if (!task) return { kind: "refused", reason: `There is no task ${taskId}.` };
+      if (task.owner !== agent || task.status !== "running") return { kind: "refused", reason: `${agent} is not holding task ${taskId}.` };
+      if (typeof step?.stepId !== "string" || step.stepId.trim() === "" || step.stepId === "done") {
+        return { kind: "refused", reason: 'A step needs a step id (and "done" is not a step).' };
+      }
+      if (this.mode === "off") return { kind: "go", idempotencyKey: null, attempt: 1, retry: false };
+      if (task.completedSteps.includes(step.stepId)) return { kind: "done" };
+      const prev = this.db.prepare("SELECT attempts FROM step_starts WHERE task_id = ? AND step_id = ?").get(taskId, step.stepId);
+      const attempt = prev ? Number(prev.attempts) + 1 : 1;
+      this.db.prepare("INSERT INTO step_starts (task_id,step_id,step_name,agent,started_at,attempts) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id,step_id) DO UPDATE SET agent=excluded.agent, attempts=excluded.attempts").run(taskId, step.stepId, step.stepName ?? step.stepId, agent, now, attempt);
+      if (prev) this.log(now, "resumed", `${agent} is retrying "${step.stepName ?? step.stepId}" on "${task.title}" (attempt ${attempt}) with the same key, so the outside service can ignore a repeat.`, taskId, agent);
+      return { kind: "go", idempotencyKey: idempotencyKey(taskId, step.stepId), attempt, retry: !!prev };
+    });
   }
   toSavePoint(r) {
     return {
@@ -7857,7 +7909,9 @@ var Hamilton = class {
           ).run(taskId, idx, step.stepId, step.stepName, commit, now, checksum(taskId, idx, step.stepId, step.stepName, commit, now));
         }
       }
+      this.db.prepare("DELETE FROM step_starts WHERE task_id = ? AND step_id = ?").run(taskId, step.stepId);
       if (finishing) {
+        this.db.prepare("DELETE FROM step_starts WHERE task_id = ?").run(taskId);
         this.db.prepare("UPDATE tasks SET status='done', owner=NULL WHERE id=?").run(taskId);
         this.log(now, "done", `${agent} finished "${task.title}".`, taskId, agent);
       } else if (this.mode === "on") {
@@ -8152,6 +8206,164 @@ function simsupRoutes(h2, now, state = createSimSupState()) {
         return true;
     }
   };
+}
+
+// packages/hamilton-mcp/src/client.ts
+var PRIORITY_WORDS = { critical: "critical", normal: "normal", can_wait: "can wait" };
+var CLIENT_USAGE = [
+  "Usage:",
+  '  hamilton add "<title>" [--priority critical|normal|can_wait] [--id <id>]',
+  "  hamilton status",
+  "Environment:",
+  "  HAMILTON_URL    default http://localhost:4141",
+  "  HAMILTON_TOKEN  the write token, if the service has one (needed for add)"
+].join("\n");
+function parseAddArgs(args, now) {
+  let title;
+  let priority = "normal";
+  let id;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--priority" || a === "-p") {
+      const v = args[++i];
+      if (!v || !PRIORITIES.includes(v)) return { error: `--priority must be one of: ${PRIORITIES.join(", ")}.` };
+      priority = v;
+    } else if (a === "--id") {
+      const v = args[++i];
+      if (!v || v.startsWith("--")) return { error: "--id needs a value." };
+      id = v;
+    } else if (a.startsWith("--")) {
+      return { error: `Unknown option ${a}.` };
+    } else if (title === void 0) {
+      title = a;
+    } else {
+      return { error: 'Put the title in quotes: hamilton add "Fix the login bug".' };
+    }
+  }
+  if (!title || title.trim() === "") return { error: "The task needs a title." };
+  return { title, priority, id: id ?? `cli-${now.toString(36)}` };
+}
+function safeForToken(url2) {
+  try {
+    const u = new URL(url2);
+    if (u.username || u.password) return false;
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+function shownUrl(url2) {
+  try {
+    return new URL(url2).origin;
+  } catch {
+    return "the HAMILTON_URL address (not a valid URL)";
+  }
+}
+function writeHeaders(env) {
+  const h2 = { "content-type": "application/json" };
+  if (env.token) h2.authorization = `Bearer ${env.token}`;
+  return h2;
+}
+async function reach(env, path, init) {
+  try {
+    const r = await env.fetch(`${env.url}${path}`, { ...init, signal: AbortSignal.timeout(env.timeoutMs ?? 1e4) });
+    const text2 = await r.text();
+    let body = text2;
+    try {
+      body = JSON.parse(text2);
+    } catch {
+    }
+    return { status: r.status, body };
+  } catch (e) {
+    const err = e;
+    const why = err.name === "TimeoutError" || err.name === "AbortError" ? "no answer in time" : err.message.replace(/\/\/[^/@\s]*@/g, "//");
+    return { down: `Can't reach HAMILTON at ${shownUrl(env.url)} (${why}). Is it running? Start it with: pnpm hamilton serve` };
+  }
+}
+async function runAdd(args, env) {
+  const parsed = parseAddArgs(args, env.now());
+  if ("error" in parsed) return { code: 2, out: `${parsed.error}
+
+${CLIENT_USAGE}` };
+  if (env.token && !safeForToken(env.url)) {
+    return {
+      code: 1,
+      out: `Not sent: ${shownUrl(env.url)} is plain http to another machine, or the address holds a password, so the write token could leak. Use a plain https address.`
+    };
+  }
+  const r = await reach(env, "/tasks", {
+    method: "POST",
+    headers: writeHeaders(env),
+    body: JSON.stringify(parsed)
+  });
+  if ("down" in r) return { code: 1, out: r.down };
+  if (r.status === 401) {
+    return { code: 1, out: "HAMILTON refused: this service needs the write token. Set HAMILTON_TOKEN and try again." };
+  }
+  const body = r.body;
+  if (r.status !== 200 || typeof body !== "object" || body === null || !("ok" in body)) {
+    return { code: 1, out: `HAMILTON answered ${r.status}: ${typeof body === "string" ? body : JSON.stringify(body)}` };
+  }
+  if (!body.ok) return { code: 1, out: `Not added: ${body.reason}` };
+  const t = body.task;
+  if (!t || typeof t !== "object" || typeof t.id !== "string") {
+    return { code: 1, out: `${shownUrl(env.url)} said ok but sent no task back. Is that really HAMILTON?` };
+  }
+  const where = t.status === "running" ? `${t.owner} is on it now.` : t.reservedFor ? `Every agent is busy, so it goes to ${clean(t.reservedFor)} at its next check-in, and ${clean(t.reservedFor)}'s current task is paused with its progress saved.` : t.priority === "critical" ? "It goes first: the next agent to check in gets it." : "It is waiting in line.";
+  return { code: 0, out: `Added task ${t.id} "${t.title}" as ${PRIORITY_WORDS[t.priority]}. ${where}` };
+}
+function clean(text2) {
+  return String(text2 ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
+}
+function looksLikeBoard(b) {
+  if (typeof b !== "object" || b === null) return false;
+  const x = b;
+  return Array.isArray(x.tasks) && Array.isArray(x.agents) && Array.isArray(x.alarms) && typeof x.capacity === "number";
+}
+function formatStatus(b) {
+  const lines = [];
+  const running = b.tasks.filter((t) => t.status === "running");
+  const lineUp = b.tasks.filter((t) => t.status === "waiting" || t.status === "paused" || t.status === "held").sort((x, y) => y.effectivePriority - x.effectivePriority || x.seq - y.seq);
+  const done = b.tasks.filter((t) => t.status === "done").length;
+  lines.push(`HAMILTON is ${b.mode === "on" ? "on" : "off (plain arrival order, no alarms)"}. ${running.length} of ${b.capacity} agents working.`);
+  lines.push("");
+  lines.push("Working now:");
+  if (running.length === 0) lines.push("  nobody");
+  for (const t of running) {
+    const step = t.savePoint ? `, last saved: ${clean(t.savePoint.stepName)}` : "";
+    lines.push(`  ${clean(t.owner)}: ${clean(t.id)} "${clean(t.title)}" (${clean(PRIORITY_WORDS[t.priority])}${step})`);
+  }
+  lines.push("");
+  lines.push("Next in line:");
+  if (lineUp.length === 0) lines.push("  nothing waiting");
+  for (const t of lineUp) {
+    const note = t.status === "paused" ? `paused, resumes from "${clean(t.savePoint?.stepName ?? "the start")}"` : t.status === "held" ? `held after ${clean(t.lastOwner ?? "its agent")} went silent, progress saved` : t.reservedFor ? `waiting, goes to ${clean(t.reservedFor)} at its next check-in` : "waiting";
+    lines.push(`  ${clean(t.id)} "${clean(t.title)}" (${clean(PRIORITY_WORDS[t.priority])}, ${note})`);
+  }
+  lines.push("");
+  lines.push(`Done: ${done}.`);
+  const recent = b.alarms.slice(-3);
+  if (recent.length > 0) {
+    lines.push("");
+    lines.push("Latest alarms:");
+    for (const a of recent) lines.push(`  ${clean(a.display)}: ${clean(a.sentence)}`);
+  }
+  return lines.join("\n");
+}
+async function runStatus(env) {
+  const r = await reach(env, "/board", { headers: { accept: "application/json" } });
+  if ("down" in r) return { code: 1, out: r.down };
+  if (r.status !== 200) return { code: 1, out: `HAMILTON answered ${r.status} for the board.` };
+  if (!looksLikeBoard(r.body)) {
+    return { code: 1, out: `${shownUrl(env.url)} answered, but that doesn't look like HAMILTON's board.` };
+  }
+  return { code: 0, out: formatStatus(r.body) };
+}
+async function runClient(cmd2, args, env) {
+  if (cmd2 === "add") return runAdd(args, env);
+  if (cmd2 === "status") return runStatus(env);
+  return { code: 2, out: CLIENT_USAGE };
 }
 
 // packages/hamilton-mcp/src/idle-reset.ts
@@ -11109,8 +11321,8 @@ var ZodTuple = class _ZodTuple extends ZodType {
       });
       return INVALID;
     }
-    const rest = this._def.rest;
-    if (!rest && ctx.data.length > this._def.items.length) {
+    const rest2 = this._def.rest;
+    if (!rest2 && ctx.data.length > this._def.items.length) {
       addIssueToContext(ctx, {
         code: ZodIssueCode.too_big,
         maximum: this._def.items.length,
@@ -11137,10 +11349,10 @@ var ZodTuple = class _ZodTuple extends ZodType {
   get items() {
     return this._def.items;
   }
-  rest(rest) {
+  rest(rest2) {
     return new _ZodTuple({
       ...this._def,
-      rest
+      rest: rest2
     });
   }
 };
@@ -15953,9 +16165,9 @@ var $ZodTuple = /* @__PURE__ */ $constructor("$ZodTuple", (inst, def) => {
     }
     if (def.rest && !itemAborted) {
       let i = items.length - 1;
-      const rest = input2.slice(items.length);
+      const rest2 = input2.slice(items.length);
       let seen = payload.issues.length;
-      for (const el of rest) {
+      for (const el of rest2) {
         if (abortEarly && payload.issues.length !== seen) {
           if (aborted(payload, seen))
             break;
@@ -25925,11 +26137,11 @@ function generateNonOptionalCheck(doc, ctx, schema, accessor) {
 function generateTupleCheck(doc, ctx, schema, accessor) {
   const def = schema._zod.def;
   const items = def.items;
-  const rest = def.rest;
+  const rest2 = def.rest;
   doc.write(`if (!Array.isArray(${accessor})) return INVALID;`);
   const optinStart = getTupleOptStart2(items, "optin");
   const optoutStart = getTupleOptStart2(items, "optout");
-  if (rest) {
+  if (rest2) {
     doc.write(`if (${accessor}.length < ${optinStart}) return INVALID;`);
   } else {
     doc.write(`if (${accessor}.length < ${optinStart} || ${accessor}.length > ${items.length}) return INVALID;`);
@@ -25976,13 +26188,13 @@ function generateTupleCheck(doc, ctx, schema, accessor) {
       doc.write(`${outputVar}[${i}] = ${elemOutput};`);
     }
   }
-  if (rest) {
+  if (rest2) {
     const iVar = newVar(ctx);
     const elemVar = newVar(ctx);
     doc.write(`for (let ${iVar} = ${items.length}; ${iVar} < ${accessor}.length; ${iVar}++) {`);
     doc.indented((d) => {
       d.write(`const ${elemVar} = ${accessor}[${iVar}];`);
-      const elemOutput = compileChild(d, ctx, rest, elemVar);
+      const elemOutput = compileChild(d, ctx, rest2, elemVar);
       d.write(`${outputVar}[${iVar}] = ${elemOutput};`);
     });
     doc.write(`}`);
@@ -27130,11 +27342,11 @@ function _intersection(Class2, left, right) {
 function _tuple(Class2, items, _paramsOrRest, _params) {
   const hasRest = _paramsOrRest instanceof $ZodType;
   const params = hasRest ? _params : _paramsOrRest;
-  const rest = hasRest ? _paramsOrRest : null;
+  const rest2 = hasRest ? _paramsOrRest : null;
   return new Class2({
     type: "tuple",
     items,
-    rest,
+    rest: rest2,
     ...normalizeParams(params)
   });
 }
@@ -27731,8 +27943,8 @@ function foldIntersection(json3) {
     const keyword = UNION_KEYS.find((k) => Array.isArray(union2[k]));
     if (Object.keys(union2).length !== 1)
       return;
-    const rest = allOf.filter((m) => m !== union2);
-    const branches = union2[keyword].map((branch) => foldObjects([...rest, branch]));
+    const rest2 = allOf.filter((m) => m !== union2);
+    const branches = union2[keyword].map((branch) => foldObjects([...rest2, branch]));
     if (branches.some((b) => !b))
       return;
     folded = { [keyword]: branches };
@@ -28136,11 +28348,11 @@ var numberProcessor = (schema, ctx, _json, params) => {
       else
         handleUnrepresentable(schema, ctx, json3, params, `A multipleOf divisor of ${divisor} cannot be represented in JSON Schema`);
     }
-    const [first, ...rest] = divisors;
+    const [first, ...rest2] = divisors;
     if (first !== void 0)
       json3.multipleOf = first;
-    if (rest.length)
-      json3.allOf = [...json3.allOf ?? [], ...rest.map((m) => ({ multipleOf: m }))];
+    if (rest2.length)
+      json3.allOf = [...json3.allOf ?? [], ...rest2.map((m) => ({ multipleOf: m }))];
   }
 };
 var booleanProcessor = (_schema, _ctx, json3, _params) => {
@@ -28381,7 +28593,7 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     ...params,
     path: [...params.path, prefixPath, i]
   }));
-  const rest = def.rest ? processSchema(def.rest, ctx, {
+  const rest2 = def.rest ? processSchema(def.rest, ctx, {
     ...params,
     path: [...params.path, restPath, ...ctx.target === "openapi-3.0" ? [def.items.length] : []]
   }) : null;
@@ -28399,8 +28611,8 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     json3.prefixItems = prefixItems;
     if (isClosed) {
       json3.items = false;
-    } else if (rest) {
-      json3.items = rest;
+    } else if (rest2) {
+      json3.items = rest2;
     }
     if (minItems > 0)
       json3.minItems = minItems;
@@ -28410,8 +28622,8 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     json3.items = {
       anyOf: prefixItems
     };
-    if (rest) {
-      json3.items.anyOf.push(rest);
+    if (rest2) {
+      json3.items.anyOf.push(rest2);
     }
     if (minItems > 0)
       json3.minItems = minItems;
@@ -28421,8 +28633,8 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     json3.items = prefixItems;
     if (isClosed) {
       json3.additionalItems = false;
-    } else if (rest) {
-      json3.additionalItems = rest;
+    } else if (rest2) {
+      json3.additionalItems = rest2;
     }
     if (minItems > 0)
       json3.minItems = minItems;
@@ -28459,17 +28671,17 @@ function stringifyKeyNames(bySchema, json3, visited) {
   const values = json3.enum ?? (json3.const !== void 0 ? [json3.const] : void 0);
   if (!numericType && !values?.some((v) => typeof v === "number"))
     return json3;
-  const { minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, format, id, ...rest } = json3;
-  if (rest.enum)
-    rest.enum = rest.enum.map((v) => typeof v === "number" ? String(v) : v);
-  else if (typeof rest.const === "number")
-    rest.const = String(rest.const);
+  const { minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, format, id, ...rest2 } = json3;
+  if (rest2.enum)
+    rest2.enum = rest2.enum.map((v) => typeof v === "number" ? String(v) : v);
+  else if (typeof rest2.const === "number")
+    rest2.const = String(rest2.const);
   if (!numericType)
-    return rest;
-  rest.type = "string";
+    return rest2;
+  rest2.type = "string";
   if (!values)
-    rest.pattern = (types.includes("number") ? number : integer).source;
-  return rest;
+    rest2.pattern = (types.includes("number") ? number : integer).source;
+  return rest2;
 }
 var pendingRecords = /* @__PURE__ */ new WeakMap();
 function rewriteKeyNames(ctx) {
@@ -28982,8 +29194,8 @@ function visit(schema, fnOrHandlers) {
       }
       case "lazy": {
         const original = def.getter;
-        const { _cachedInner, ...rest } = def;
-        return clone(s, { ...rest, getter: () => run(original()) });
+        const { _cachedInner, ...rest2 } = def;
+        return clone(s, { ...rest2, getter: () => run(original()) });
       }
       // A leaf by choice: `parts` are regex fragments, not data positions.
       case "template_literal":
@@ -30659,10 +30871,10 @@ var ZodTuple2 = /* @__PURE__ */ $constructor("ZodTuple", (inst, def) => {
   ZodType2.init(inst, def);
   inst._zod.processJSONSchema = (ctx, json3, params) => tupleProcessor(inst, ctx, json3, params);
 }, {
-  rest(rest) {
+  rest(rest2) {
     return this.clone({
       ...this._zod.def,
-      rest
+      rest: rest2
     });
   },
   partial() {
@@ -30678,11 +30890,11 @@ var ZodTuple2 = /* @__PURE__ */ $constructor("ZodTuple", (inst, def) => {
 function tuple(items, _paramsOrRest, _params) {
   const hasRest = _paramsOrRest instanceof $ZodType;
   const params = hasRest ? _params : _paramsOrRest;
-  const rest = hasRest ? _paramsOrRest : null;
+  const rest2 = hasRest ? _paramsOrRest : null;
   return new ZodTuple2({
     type: "tuple",
     items,
-    rest,
+    rest: rest2,
     ...util_exports.normalizeParams(params)
   });
 }
@@ -31811,9 +32023,9 @@ function convertBaseSchema(schema, ctx) {
         const minItems = typeof schema.minItems === "number" ? schema.minItems : 0;
         const tupleItems = prefixItems.map((item) => convertSchema(item, ctx));
         const positionalItems = applyMinItems(tupleItems, minItems);
-        const rest = !Array.isArray(items) ? getTupleRest(items, ctx) : void 0;
+        const rest2 = !Array.isArray(items) ? getTupleRest(items, ctx) : void 0;
         const tupleSchema = z.tuple(positionalItems);
-        zodSchema = rest ? tupleSchema.rest(rest) : tupleSchema;
+        zodSchema = rest2 ? tupleSchema.rest(rest2) : tupleSchema;
         if (typeof schema.minItems === "number") {
           zodSchema = zodSchema.check(z.minLength(schema.minItems));
         }
@@ -31824,9 +32036,9 @@ function convertBaseSchema(schema, ctx) {
         const minItems = typeof schema.minItems === "number" ? schema.minItems : 0;
         const tupleItems = items.map((item) => convertSchema(item, ctx));
         const positionalItems = applyMinItems(tupleItems, minItems);
-        const rest = getTupleRest(schema.additionalItems, ctx);
+        const rest2 = getTupleRest(schema.additionalItems, ctx);
         const tupleSchema = z.tuple(positionalItems);
-        zodSchema = rest ? tupleSchema.rest(rest) : tupleSchema;
+        zodSchema = rest2 ? tupleSchema.rest(rest2) : tupleSchema;
         if (typeof schema.minItems === "number") {
           zodSchema = zodSchema.check(z.minLength(schema.minItems));
         }
@@ -33862,8 +34074,8 @@ function parseIntersectionDef(def, refs) {
     } else {
       let nestedSchema = schema;
       if ("additionalProperties" in schema && schema.additionalProperties === false) {
-        const { additionalProperties, ...rest } = schema;
-        nestedSchema = rest;
+        const { additionalProperties, ...rest2 } = schema;
+        nestedSchema = rest2;
       } else {
         unevaluatedProperties = void 0;
       }
@@ -37097,12 +37309,12 @@ var McpServer = class {
     });
     this._promptHandlersInitialized = true;
   }
-  resource(name, uriOrTemplate, ...rest) {
+  resource(name, uriOrTemplate, ...rest2) {
     let metadata;
-    if (typeof rest[0] === "object") {
-      metadata = rest.shift();
+    if (typeof rest2[0] === "object") {
+      metadata = rest2.shift();
     }
-    const readCallback = rest[0];
+    const readCallback = rest2[0];
     if (typeof uriOrTemplate === "string") {
       if (this._registeredResources[uriOrTemplate]) {
         throw new Error(`Resource ${uriOrTemplate} is already registered`);
@@ -37301,7 +37513,7 @@ var McpServer = class {
   /**
    * tool() implementation. Parses arguments passed to overrides defined above.
    */
-  tool(name, ...rest) {
+  tool(name, ...rest2) {
     if (this._registeredTools[name]) {
       throw new Error(`Tool ${name} is already registered`);
     }
@@ -37309,24 +37521,24 @@ var McpServer = class {
     let inputSchema;
     let outputSchema;
     let annotations;
-    if (typeof rest[0] === "string") {
-      description = rest.shift();
+    if (typeof rest2[0] === "string") {
+      description = rest2.shift();
     }
-    if (rest.length > 1) {
-      const firstArg = rest[0];
+    if (rest2.length > 1) {
+      const firstArg = rest2[0];
       if (isZodRawShapeCompat(firstArg)) {
-        inputSchema = rest.shift();
-        if (rest.length > 1 && typeof rest[0] === "object" && rest[0] !== null && !isZodRawShapeCompat(rest[0])) {
-          annotations = rest.shift();
+        inputSchema = rest2.shift();
+        if (rest2.length > 1 && typeof rest2[0] === "object" && rest2[0] !== null && !isZodRawShapeCompat(rest2[0])) {
+          annotations = rest2.shift();
         }
       } else if (typeof firstArg === "object" && firstArg !== null) {
         if (Object.values(firstArg).some((v) => typeof v === "object" && v !== null)) {
           throw new Error(`Tool ${name} expected a Zod schema or ToolAnnotations, but received an unrecognized object`);
         }
-        annotations = rest.shift();
+        annotations = rest2.shift();
       }
     }
-    const callback = rest[0];
+    const callback = rest2[0];
     return this._createRegisteredTool(name, void 0, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, void 0, callback);
   }
   /**
@@ -37339,19 +37551,19 @@ var McpServer = class {
     const { title, description, inputSchema, outputSchema, annotations, _meta } = config2;
     return this._createRegisteredTool(name, title, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, _meta, cb);
   }
-  prompt(name, ...rest) {
+  prompt(name, ...rest2) {
     if (this._registeredPrompts[name]) {
       throw new Error(`Prompt ${name} is already registered`);
     }
     let description;
-    if (typeof rest[0] === "string") {
-      description = rest.shift();
+    if (typeof rest2[0] === "string") {
+      description = rest2.shift();
     }
     let argsSchema;
-    if (rest.length > 1) {
-      argsSchema = rest.shift();
+    if (rest2.length > 1) {
+      argsSchema = rest2.shift();
     }
-    const cb = rest[0];
+    const cb = rest2[0];
     const registeredPrompt = this._createRegisteredPrompt(name, void 0, description, argsSchema, cb);
     this.setPromptRequestHandlers();
     this.sendPromptListChanged();
@@ -39640,6 +39852,7 @@ var StreamableHTTPServerTransport = class {
 };
 
 // packages/hamilton-mcp/src/tools.ts
+var pendingNote = (p) => p ? ` Careful: step "${p.stepName}" (${p.stepId}) was started but never saved, so it may already have taken effect. Before redoing it, call start_step again and use the same idempotency key ${p.idempotencyKey}, or check whether it already happened.` : "";
 var text = (t, data) => ({
   content: [
     { type: "text", text: t },
@@ -39661,7 +39874,7 @@ function registerTools(server, h2, now) {
       const done = r.completedSteps.length ? ` Already done, so skip: ${r.completedSteps.join(", ")}.` : "";
       const from = r.resumeFrom ? ` Last save point: "${r.resumeFrom.stepName}"${r.resumeFrom.commit ? ` (commit ${r.resumeFrom.commit})` : ""}.` : "";
       const paused = r.pausedTaskId ? ` Your earlier task ${r.pausedTaskId} was paused with its progress saved.` : "";
-      return text(`Your task: Task ${t.id}, "${t.title}" (${t.priority.replace("_", " ")}).${done}${from}${paused}`, r);
+      return text(`Your task: Task ${t.id}, "${t.title}" (${t.priority.replace("_", " ")}).${done}${from}${paused}${pendingNote(t.pendingStep)}`, r);
     }
   );
   server.registerTool(
@@ -39684,6 +39897,29 @@ function registerTools(server, h2, now) {
     }
   );
   server.registerTool(
+    "start_step",
+    {
+      title: "I'm about to do something outside the code",
+      description: "Call this just before a step that changes something outside the code: a payment or refund, an email or message, a deploy, a ticket update. HAMILTON returns an idempotency key that stays the same if this step is ever retried. Pass it to the outside service (for example as Stripe's Idempotency-Key header) so a retry after a crash is ignored instead of done twice. Then call save_progress for the step when it is done. If HAMILTON says the step is already done, skip it.",
+      inputSchema: {
+        agent: external_exports.string().min(1).describe("Your agent name"),
+        task_id: external_exports.string().min(1).describe("The id of the task you are working on"),
+        step_id: external_exports.string().min(1).describe("A short stable id for the step, for example refund-issued"),
+        step_name: external_exports.string().describe("The step in plain words, for example Refund issued")
+      }
+    },
+    ({ agent, task_id, step_id, step_name }) => {
+      const r = h2.startStep(agent, task_id, { stepId: step_id, stepName: step_name }, now());
+      if (r.kind === "refused") return { ...text(`Not started. ${r.reason}`, r), isError: true };
+      if (r.kind === "done") return text(`Step ${step_id} is already done and saved. Skip it.`, r);
+      if (r.idempotencyKey === null) return text("Go. HAMILTON is off, so there is no idempotency key and no protection against a repeat.", r);
+      return text(
+        r.retry ? `Go, but this step was started before (this is attempt ${r.attempt}) and may already have taken effect. Use the SAME idempotency key ${r.idempotencyKey} so the outside service ignores a repeat, or check first. Then save_progress.` : `Go. Use idempotency key ${r.idempotencyKey} for the outside call, then call save_progress for this step.`,
+        r
+      );
+    }
+  );
+  server.registerTool(
     "where_was_i",
     {
       title: "I crashed, where was I?",
@@ -39695,7 +39931,7 @@ function registerTools(server, h2, now) {
       if (r.kind === "fresh") return text("Start fresh. You have no earlier task. Call next_task.", r);
       const done = r.completedSteps.length ? ` Already done, so skip: ${r.completedSteps.join(", ")}.` : " No steps are saved yet.";
       const sp = r.savePoint ? ` Latest save point: "${r.savePoint.stepName}"${r.savePoint.commit ? ` (commit ${r.savePoint.commit}), check it out and continue` : ""}.` : "";
-      return text(`You were working on Task ${r.task.id}, "${r.task.title}".${done}${sp}`, r);
+      return text(`You were working on Task ${r.task.id}, "${r.task.title}".${done}${sp}${pendingNote(r.task.pendingStep)}`, r);
     }
   );
   server.registerTool(
@@ -39895,9 +40131,26 @@ function str(v) {
 }
 
 // packages/hamilton-mcp/src/cli.ts
-var [cmd] = process.argv.slice(2);
+var [cmd = "serve", ...rest] = process.argv.slice(2);
+if (cmd === "add" || cmd === "status") {
+  let result;
+  try {
+    result = await runClient(cmd, rest, {
+      url: (process.env.HAMILTON_URL ?? "http://localhost:4141").replace(/\/+$/, ""),
+      ...process.env.HAMILTON_TOKEN?.trim() ? { token: process.env.HAMILTON_TOKEN.trim() } : {},
+      fetch,
+      now: Date.now
+    });
+  } catch (e) {
+    result = { code: 1, out: `Something went wrong talking to HAMILTON: ${e.message.replace(/\/\/[^/@\s]*@/g, "//")}` };
+  }
+  (result.code === 0 ? console.log : console.error)(result.out);
+  process.exit(result.code);
+}
 if (cmd !== "serve") {
   console.error("Usage: pnpm hamilton serve");
+  console.error(CLIENT_USAGE.replace("Usage:\n", "       ").replace("Environment:", "Client environment:"));
+  console.error("");
   console.error("Environment:");
   console.error("  PORT                           default 4141");
   console.error("  HAMILTON_HOST                  default 127.0.0.1 (use 0.0.0.0 inside a container; needs the write token)");
