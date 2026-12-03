@@ -39849,6 +39849,10 @@ async function startService(opts) {
         h2.setMode(b.mode, now());
         return send2(res, 200, { ok: true, mode: b.mode });
       }
+      if (req.method === "POST" && url2.pathname === "/reset") {
+        h2.reset(now());
+        return send2(res, 200, { ok: true });
+      }
       if (req.method === "POST" && url2.pathname === "/capacity") {
         const b = await readBody(req);
         try {
